@@ -17,14 +17,14 @@ test = false
 bench = false
 
 [dependencies]
-embedded-hal-async = "1.0"
-defmt = { version = "1.0", optional = true }
-log = { version = "0.4", optional = true }
+embedded-hal-async = "1.0.0"
+defmt = { version = "1.2.0", optional = true }
+log = { version = "0.4.35", optional = true }
 # heapless = { version = "0.8", features = ["defmt-03"] }
-embassy-time = "0.5"
+embassy-time = "0.5.1"
 usbpd-traits = "2.0.0"
-device-driver = { version = "2.1.1", default-features = false, features = ["macros"] }
-thiserror = { version = "2.0.12", default-features = false }
+device-driver = { version = "2.2.0", default-features = false, features = ["macros"] }
+thiserror = { version = "2.0.21", default-features = false }
 
 [features]
 default = []
