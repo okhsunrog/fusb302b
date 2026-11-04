@@ -422,37 +422,39 @@ device FusbLowLevel {
             field rxsop 0,
         },
     },
-    /// Interrupt Register A. Read to get status, write 1 to corresponding bit to clear.
+    /// Interrupt Register A. Reading returns and clears all interrupt flags.
     register Interrupta {
         address: 0x3E,
+        access: RO,
         fields: fieldset _ {
             size-bytes: 1,
 
-            /// OCP or over-temp interrupt (true: occurred). Write 1 to clear this flag.
+            /// OCP or over-temp interrupt (true: occurred). Cleared when this register is read.
             field i_ocp_temp 7,
-            /// Toggle done interrupt (true: occurred). Write 1 to clear this flag.
+            /// Toggle done interrupt (true: occurred). Cleared when this register is read.
             field i_togdone 6,
-            /// Soft reset fail interrupt (true: occurred). Write 1 to clear this flag.
+            /// Soft reset fail interrupt (true: occurred). Cleared when this register is read.
             field i_softfail 5,
-            /// Retry fail interrupt (true: occurred). Write 1 to clear this flag.
+            /// Retry fail interrupt (true: occurred). Cleared when this register is read.
             field i_retryfail 4,
-            /// Hard reset sent interrupt (true: occurred). Write 1 to clear this flag.
+            /// Hard reset sent interrupt (true: occurred). Cleared when this register is read.
             field i_hardsent 3,
-            /// Packet sent interrupt (true: occurred). Write 1 to clear this flag.
+            /// Packet sent interrupt (true: occurred). Cleared when this register is read.
             field i_txsent 2,
-            /// Soft reset received interrupt (true: occurred). Write 1 to clear this flag.
+            /// Soft reset received interrupt (true: occurred). Cleared when this register is read.
             field i_softrst 1,
-            /// Hard reset received interrupt (true: occurred). Write 1 to clear this flag.
+            /// Hard reset received interrupt (true: occurred). Cleared when this register is read.
             field i_hardrst 0,
         },
     },
-    /// Interrupt Register B. Read to get status, write 1 to corresponding bit to clear.
+    /// Interrupt Register B. Reading returns and clears all interrupt flags.
     register Interruptb {
         address: 0x3F,
+        access: RO,
         fields: fieldset _ {
             size-bytes: 1,
 
-            /// GoodCRC sent interrupt (true: occurred). Write 1 to clear this flag.
+            /// GoodCRC sent interrupt (true: occurred). Cleared when this register is read.
             field i_gcrcsent 0,
         },
     },
@@ -513,27 +515,28 @@ device FusbLowLevel {
             field ocp 0,
         },
     },
-    /// Interrupt Status Register. Read to get status, write 1 to corresponding bit to clear.
+    /// Interrupt Status Register. Reading returns and clears all interrupt flags.
     register Interrupt {
         address: 0x42,
+        access: RO,
         fields: fieldset _ {
             size-bytes: 1,
 
-            /// VBUSOK interrupt (true: VBUS transitioned). Write 1 to clear this flag.
+            /// VBUSOK interrupt (true: VBUS transitioned). Cleared when this register is read.
             field i_vbusok 7,
-            /// Activity interrupt (true: CC activity change). Write 1 to clear this flag.
+            /// Activity interrupt (true: CC activity change). Cleared when this register is read.
             field i_activity 6,
-            /// Comparator change interrupt (true: occurred). Write 1 to clear this flag.
+            /// Comparator change interrupt (true: occurred). Cleared when this register is read.
             field i_comp_chng 5,
-            /// CRC check interrupt (true: packet validated). Write 1 to clear this flag.
+            /// CRC check interrupt (true: packet validated). Cleared when this register is read.
             field i_crc_chk 4,
-            /// Alert interrupt (true: error condition). Write 1 to clear this flag.
+            /// Alert interrupt (true: error condition). Cleared when this register is read.
             field i_alert 3,
-            /// Wake interrupt (true: device attach attempt). Write 1 to clear this flag.
+            /// Wake interrupt (true: device attach attempt). Cleared when this register is read.
             field i_wake 2,
-            /// Collision interrupt (true: transmit attempted during activity). Write 1 to clear this flag.
+            /// Collision interrupt (true: transmit attempted during activity). Cleared when this register is read.
             field i_collision 1,
-            /// BC_LVL interrupt (true: current level changed). Write 1 to clear this flag.
+            /// BC_LVL interrupt (true: current level changed). Cleared when this register is read.
             field i_bc_lvl 0,
         },
     },

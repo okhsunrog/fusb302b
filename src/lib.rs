@@ -513,11 +513,6 @@ where
                 .await
                 .map_err(|_| DriverTxError::Discarded)?;
             if irqa.i_hardsent() {
-                self.ll
-                    .interrupta()
-                    .modify_async(|r| r.set_i_hardsent(true))
-                    .await
-                    .ok();
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -580,21 +575,11 @@ where
                 .await
                 .map_err(|_| DriverTxError::Discarded)?;
             if irqa.i_txsent() {
-                self.ll
-                    .interrupta()
-                    .modify_async(|r| r.set_i_txsent(true))
-                    .await
-                    .ok();
                 tx_result = Ok(());
                 break;
             }
             if irqa.i_retryfail() {
                 // Hardware auto-retry exhausted all attempts without receiving GoodCRC
-                self.ll
-                    .interrupta()
-                    .modify_async(|r| r.set_i_retryfail(true))
-                    .await
-                    .ok();
                 tx_result = Err(DriverTxError::Discarded);
                 break;
             }
@@ -610,11 +595,6 @@ where
                 .map_err(|_| DriverTxError::Discarded)?
                 .i_collision()
             {
-                self.ll
-                    .interrupt()
-                    .modify_async(|r| r.set_i_collision(true))
-                    .await
-                    .ok();
                 tx_result = Err(DriverTxError::Discarded);
                 break;
             }
