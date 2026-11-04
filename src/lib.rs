@@ -26,7 +26,7 @@ use device_driver::{
 use embedded_hal_async::i2c::I2c;
 use thiserror::Error;
 
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{Duration, Instant, Timer, with_deadline};
 use usbpd_traits::{Driver as SinkDriver, DriverRxError, DriverTxError};
 
 device_driver::compile!(
@@ -170,6 +170,15 @@ enum VbusSource<V> {
     External(V),
 }
 
+#[derive(Default)]
+struct Events {
+    hard_reset: bool,
+    tx_sent: bool,
+    retry_fail: bool,
+    hard_sent: bool,
+    collision: bool,
+}
+
 /// Trait for waiting on the FUSB302B INT_N pin.
 /// INT_N is open-drain, active-low: it asserts (goes LOW) when any unmasked
 /// interrupt flag is set, and returns HIGH once all flags are cleared.
@@ -208,6 +217,7 @@ where
     pub ll: FusbLowLevel<DeviceInterface<I2CBus>>,
     vbus_source: VbusSource<V>,
     int_pin: I,
+    events: Events,
     _marker: core::marker::PhantomData<E>,
 }
 
@@ -230,6 +240,7 @@ where
             ll: FusbLowLevel::new(DeviceInterface::new(i2c)),
             vbus_source: VbusSource::Internal,
             int_pin: (),
+            events: Events::default(),
             _marker: core::marker::PhantomData,
         };
 
@@ -250,6 +261,7 @@ where
             ll: FusbLowLevel::new(DeviceInterface::new(i2c)),
             vbus_source: VbusSource::Internal,
             int_pin,
+            events: Events::default(),
             _marker: core::marker::PhantomData,
         };
 
@@ -270,6 +282,7 @@ where
             ll: FusbLowLevel::new(DeviceInterface::new(i2c)),
             vbus_source: VbusSource::External(vbus_detect),
             int_pin: (),
+            events: Events::default(),
             _marker: core::marker::PhantomData,
         };
 
@@ -295,6 +308,7 @@ where
             ll: FusbLowLevel::new(DeviceInterface::new(i2c)),
             vbus_source: VbusSource::External(vbus_detect),
             int_pin,
+            events: Events::default(),
             _marker: core::marker::PhantomData,
         };
 
@@ -468,6 +482,39 @@ where
     pub async fn get_device_info(&mut self) -> Result<DeviceId, FusbError<E>> {
         self.ll.device_id().read_async().await
     }
+
+    // All three interrupt registers are read-to-clear. Retain events needed by
+    // another operation even if a future is cancelled between I2C transactions.
+    async fn read_events(&mut self) -> Result<Status1, FusbError<E>> {
+        // Like IronOS, use one burst, not separate transactions for each IRQ.
+        // I_GCRCSENT must be cleared too, otherwise INT_N stays low forever.
+        let mut status = [0; 7];
+        self.ll.status_snapshot().read_async(&mut status).await?;
+        let a = status[2];
+        self.events.hard_reset |= a & 1 != 0;
+        self.events.tx_sent |= a & 4 != 0;
+        self.events.retry_fail |= a & 0x10 != 0;
+        self.events.hard_sent |= a & 8 != 0;
+        self.events.collision |= status[6] & 2 != 0;
+        Ok(Status1::from([status[5]]))
+    }
+
+    async fn reset_fifos(&mut self) -> Result<(), FusbError<E>> {
+        self.ll
+            .control_0()
+            .modify_async(|r| r.set_tx_flush(true))
+            .await?;
+        self.ll
+            .control_1()
+            .modify_async(|r| r.set_rx_flush(true))
+            .await?;
+        self.ll
+            .reset()
+            .write_async(|r| r.set_pd_reset(true))
+            .await?;
+        self.events = Events::default();
+        Ok(())
+    }
 }
 
 impl<I2CBus, E, V, I> SinkDriver for Fusb302b<I2CBus, E, V, I>
@@ -490,6 +537,8 @@ where
                     {
                         return;
                     }
+                    // Drain every unmasked source before waiting for INT_N.
+                    let _ = self.read_events().await;
                     self.int_pin.wait_for_interrupt().await;
                 }
             }
@@ -498,6 +547,9 @@ where
     }
 
     async fn transmit_hard_reset(&mut self) -> Result<(), DriverTxError> {
+        self.reset_fifos()
+            .await
+            .map_err(|_| DriverTxError::Discarded)?;
         self.ll
             .control_3()
             .modify_async(|r| r.set_send_hard_reset(true))
@@ -506,23 +558,45 @@ where
 
         let deadline = Instant::now() + Duration::from_millis(5);
         loop {
-            let irqa = self
-                .ll
-                .interrupta()
-                .read_async()
+            self.read_events()
                 .await
                 .map_err(|_| DriverTxError::Discarded)?;
-            if irqa.i_hardsent() {
+            if self.events.hard_reset {
+                return Err(DriverTxError::HardReset);
+            }
+            if core::mem::take(&mut self.events.hard_sent) {
                 return Ok(());
             }
             if Instant::now() >= deadline {
                 return Err(DriverTxError::Discarded);
             }
-            self.int_pin.wait_for_interrupt().await;
+            let _ = with_deadline(deadline, self.int_pin.wait_for_interrupt()).await;
         }
     }
 
     async fn transmit(&mut self, data: &[u8]) -> Result<(), DriverTxError> {
+        // A standard PD frame is a two-byte header plus at most seven PDOs.
+        if data.len() < 2 || data.len() > 30 {
+            return Err(DriverTxError::Discarded);
+        }
+        self.read_events()
+            .await
+            .map_err(|_| DriverTxError::Discarded)?;
+        if self.events.hard_reset {
+            self.reset_fifos()
+                .await
+                .map_err(|_| DriverTxError::Discarded)?;
+            return Err(DriverTxError::HardReset);
+        }
+        // Completion from a previous cancelled/failed transmission is stale.
+        self.events.tx_sent = false;
+        self.events.retry_fail = false;
+        self.events.collision = false;
+        self.ll
+            .control_0()
+            .modify_async(|r| r.set_tx_flush(true))
+            .await
+            .map_err(|_| DriverTxError::Discarded)?;
         self.ll
             .power()
             .modify_async(|r| r.set_pwr_3_internal_oscillator_enable(true))
@@ -568,40 +642,33 @@ where
         let mut tx_result = Err(DriverTxError::Discarded);
 
         loop {
-            let irqa = self
-                .ll
-                .interrupta()
-                .read_async()
+            self.read_events()
                 .await
                 .map_err(|_| DriverTxError::Discarded)?;
-            if irqa.i_txsent() {
+            if self.events.hard_reset {
+                self.reset_fifos()
+                    .await
+                    .map_err(|_| DriverTxError::Discarded)?;
+                tx_result = Err(DriverTxError::HardReset);
+                break;
+            }
+            if core::mem::take(&mut self.events.tx_sent) {
                 tx_result = Ok(());
                 break;
             }
-            if irqa.i_retryfail() {
+            if core::mem::take(&mut self.events.retry_fail) {
                 // Hardware auto-retry exhausted all attempts without receiving GoodCRC
                 tx_result = Err(DriverTxError::Discarded);
                 break;
             }
-            if irqa.i_hardrst() {
-                tx_result = Err(DriverTxError::HardReset);
-                break;
-            }
-            if self
-                .ll
-                .interrupt()
-                .read_async()
-                .await
-                .map_err(|_| DriverTxError::Discarded)?
-                .i_collision()
-            {
+            if core::mem::take(&mut self.events.collision) {
                 tx_result = Err(DriverTxError::Discarded);
                 break;
             }
             if Instant::now() >= deadline {
                 break;
             }
-            self.int_pin.wait_for_interrupt().await;
+            let _ = with_deadline(deadline, self.int_pin.wait_for_interrupt()).await;
         }
 
         self.ll
@@ -613,45 +680,62 @@ where
     }
 
     async fn receive(&mut self, buffer: &mut [u8]) -> Result<usize, DriverRxError> {
+        if buffer.len() < 2 {
+            return Err(DriverRxError::Discarded);
+        }
         let deadline = Instant::now() + Duration::from_millis(20);
         loop {
-            let irqa = self
-                .ll
-                .interrupta()
-                .read_async()
+            let status1 = self
+                .read_events()
                 .await
                 .map_err(|_| DriverRxError::Discarded)?;
-            if irqa.i_hardrst() {
+            if self.events.hard_reset {
+                self.reset_fifos()
+                    .await
+                    .map_err(|_| DriverRxError::Discarded)?;
                 return Err(DriverRxError::HardReset);
             }
             // Use RX_EMPTY from STATUS1 (R-only) instead of I_CRC_CHK from
             // INTERRUPT (R/C). The INTERRUPT register is read-cleared, and
             // transmit() reads it to check I_COLLISION — which clears I_CRC_CHK
             // as a side effect, causing a race condition.
-            let status1 = self
-                .ll
-                .status_1()
-                .read_async()
-                .await
-                .map_err(|_| DriverRxError::Discarded)?;
             if !status1.rx_empty() {
-                break;
+                let length = self.read_frame(buffer).await?;
+                let header = u16::from_le_bytes([buffer[0], buffer[1]]);
+                // AUTO_RETRY already consumed this acknowledgement logically.
+                // FUSB302 still puts it in RX FIFO. Never deliver it to the PE:
+                // Ready would reply NotSupported, creating an endless exchange.
+                if header & 0x801f == 1 && length == 2 {
+                    if Instant::now() >= deadline {
+                        return Err(DriverRxError::Discarded);
+                    }
+                    continue;
+                }
+                return Ok(length);
             }
             if Instant::now() >= deadline {
                 return Err(DriverRxError::Discarded);
             }
-            self.int_pin.wait_for_interrupt().await;
+            let _ = with_deadline(deadline, self.int_pin.wait_for_interrupt()).await;
         }
+    }
+}
 
-        let mut token_buf = [0u8; 1];
+impl<I2CBus, E, V, I> Fusb302b<I2CBus, E, V, I>
+where
+    I2CBus: I2c<Error = E> + 'static,
+    E: core::fmt::Debug,
+{
+    async fn read_frame(&mut self, buffer: &mut [u8]) -> Result<usize, DriverRxError> {
+        let mut prefix = [0u8; 3];
         self.ll
             .fifo()
-            .read_async(&mut token_buf)
+            .read_async(&mut prefix)
             .await
             .map_err(|_| DriverRxError::Discarded)?;
 
         // Check if the received byte is a valid Start-of-Packet token.
-        if (token_buf[0] & token::SOP_MASK) != token::SOP_PATTERN {
+        if (prefix[0] & token::SOP_MASK) != token::SOP_PATTERN {
             self.ll
                 .control_1()
                 .modify_async(|r| r.set_rx_flush(true))
@@ -662,13 +746,7 @@ where
 
         // The I2C buffer interface always fills the whole slice, so a single
         // read is an exact read here.
-        let mut header_buf = [0u8; 2];
-        self.ll
-            .fifo()
-            .read_async(&mut header_buf)
-            .await
-            .map_err(|_| DriverRxError::Discarded)?;
-
+        let header_buf = [prefix[1], prefix[2]];
         let header = u16::from_le_bytes(header_buf);
         let num_data_objects = ((header >> 12) & 0x7) as usize;
         let payload_len = num_data_objects * 4;
@@ -684,20 +762,15 @@ where
         }
 
         buffer[0..2].copy_from_slice(&header_buf);
-        if payload_len > 0 {
-            self.ll
-                .fifo()
-                .read_async(&mut buffer[2..total_len])
-                .await
-                .map_err(|_| DriverRxError::Discarded)?;
-        }
-
-        let mut crc_buf = [0u8; 4];
+        // Read the payload and trailing CRC in one transaction. The PHY
+        // already validated the CRC; only payload bytes reach the caller.
+        let mut payload_crc = [0u8; 32];
         self.ll
             .fifo()
-            .read_async(&mut crc_buf)
+            .read_async(&mut payload_crc[..payload_len + 4])
             .await
             .map_err(|_| DriverRxError::Discarded)?;
+        buffer[2..total_len].copy_from_slice(&payload_crc[..payload_len]);
 
         Ok(total_len)
     }

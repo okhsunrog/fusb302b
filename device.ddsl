@@ -540,6 +540,11 @@ device FusbLowLevel {
             field i_bc_lvl 0,
         },
     },
+    /// Read-only burst of STATUS0A through INTERRUPT, including all read-to-clear IRQs.
+    buffer StatusSnapshot {
+        address: 0x3C,
+        access: RO,
+    },
     /// FIFO buffer for USB PD communication (write to Tx, read from Rx).
     buffer Fifo {
         address: 0x43,

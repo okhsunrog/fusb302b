@@ -59,7 +59,7 @@ async fn main(_spawner: Spawner) {
     let i2c = I2c::new(p.I2C1, ...);
 
     // 1. Instantiate and initialize your FUSB302B driver
-    let fusb_driver = match Fusb302b::new_and_init(i2c).await {
+    let fusb_driver = match Fusb302b::init(i2c).await {
         Ok(driver) => driver,
         Err(e) => {
             error!("Failed to initialize FUSB302B: {:?}", e);
@@ -81,6 +81,42 @@ async fn main(_spawner: Spawner) {
     }
 }
 ```
+
+### Boards without the FUSB302 VBUS sense connection
+
+`init` and `init_with_interrupt_pin` wait for `STATUS0.VBUSOK`. For boards
+such as Pinecil V2, whose FUSB302 VBUS pin is not connected, use the existing
+external detector API instead:
+
+```rust,ignore
+let driver = Fusb302b::init_with_vbus_and_interrupt(
+    i2c,
+    external_vbus_detector,
+    fusb302b::GpioInterrupt(int_n),
+).await?;
+```
+
+`external_vbus_detector` implements `VbusDetect`. The `()` implementation
+returns immediately; it is appropriate only when the board can assume power
+is present. It does not measure voltage or detect detach. This board decision
+belongs to the application, rather than changing the built-in detector.
+
+### Interrupt and acknowledgement handling
+
+All unmasked interrupt registers (`INTERRUPTA`, `INTERRUPTB`, `INTERRUPT`)
+are read and cleared during servicing. Events needed by a later operation
+are retained in driver state. RX availability comes from `STATUS1.RX_EMPTY`,
+so clearing `I_CRC_CHK` does not discard a queued message.
+
+With `HAS_AUTO_RETRY`, successful `transmit` already means hardware verified
+the matching GoodCRC. The PHY also places that frame in RX FIFO; `receive`
+consumes it without forwarding it to the policy engine, preserving subsequent
+Accept/PS_RDY/data frames. GPIO waits in RX/TX/hard-reset operations are bounded
+by their operation deadline, including when no interrupt ever arrives.
+
+Host regression tests emulate FIFO contents, read-to-clear registers, missing
+IRQs, stale TX completion and hard reset. Run `cargo test --test driver` and
+check `log` and `defmt` separately; these logging features are mutually exclusive.
 
 ## Acknowledgements
 

@@ -32,4 +32,9 @@ std = ["thiserror/std"]
 log = ["dep:log"]
 defmt = ["dep:defmt", "embedded-hal-async/defmt-03", "device-driver/defmt"]
 
+[dev-dependencies]
+critical-section = { version = "1.2.0", features = ["std"] }
+embassy-time = { version = "0.5.1", features = ["std", "generic-queue-64"] }
+tokio = { version = "1.54.1", features = ["macros", "rt", "time"] }
+
 
