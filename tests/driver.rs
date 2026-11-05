@@ -17,6 +17,7 @@ struct Model {
     tx_good_crc: bool,
     stall_fifo_reset: bool,
     frame_on_auto_crc: Option<Vec<u8>>,
+    tx_frames: Vec<Vec<u8>>,
 }
 
 impl Default for Model {
@@ -33,6 +34,7 @@ impl Default for Model {
             tx_good_crc: false,
             stall_fifo_reset: false,
             frame_on_auto_crc: None,
+            tx_frames: Vec::new(),
         }
     }
 }
@@ -83,6 +85,7 @@ impl Model {
 
     fn write(&mut self, address: u8, data: &[u8]) {
         if address == 0x43 {
+            self.tx_frames.push(data.to_vec());
             self.registers[0x3e] |= self.tx_event;
             if self.tx_good_crc {
                 self.push_frame(&[0x41, 0x01]);
@@ -377,4 +380,84 @@ async fn malformed_buffer_sizes_do_not_panic_or_write_the_fifo() {
         Err(DriverRxError::Discarded)
     ));
     assert!(bus.0.lock().unwrap().fifo.is_empty());
+}
+
+#[tokio::test]
+async fn transmit_encodes_control_and_maximum_data_frames_in_one_write_each() {
+    let (mut driver, bus) = driver().await;
+    let control = [0x80, 0];
+    let mut data = [0x5a; 30];
+    data[..2].copy_from_slice(&[0x81, 0x71]);
+    for message in [&control[..], &data[..]] {
+        driver.transmit(message).await.unwrap();
+    }
+    let m = bus.0.lock().unwrap();
+    assert_eq!(m.tx_frames.len(), 2);
+    assert_eq!(
+        m.tx_frames[0],
+        [
+            0x12, 0x12, 0x12, 0x13, 0x82, 0x80, 0, 0xff, 0x14, 0xfe, 0xa1
+        ]
+    );
+    assert_eq!(&m.tx_frames[1][..5], &[0x12, 0x12, 0x12, 0x13, 0x9e]);
+    assert_eq!(&m.tx_frames[1][5..35], &data);
+    assert_eq!(&m.tx_frames[1][35..], &[0xff, 0x14, 0xfe, 0xa1]);
+}
+
+#[tokio::test]
+async fn all_object_counts_preserve_the_next_queued_packet_and_fifo_read_count() {
+    let (mut driver, bus) = driver().await;
+    for count in 0..=7u8 {
+        let mut frame = vec![0x82, count << 4];
+        frame.extend((0..usize::from(count) * 4).map(|i| i as u8));
+        let before = {
+            let mut m = bus.0.lock().unwrap();
+            m.push_frame(&frame);
+            m.push_frame(&[0x43, 0x03]);
+            m.reads[0x43]
+        };
+        let mut buffer = [0; 30];
+        let len = driver.receive(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..len], &frame);
+        assert_eq!(driver.receive(&mut buffer).await.unwrap(), 2);
+        assert_eq!(&buffer[..2], &[0x43, 0x03]);
+        let m = bus.0.lock().unwrap();
+        assert!(m.fifo.is_empty());
+        assert_eq!(m.reads[0x43] - before, if count == 0 { 2 } else { 3 });
+    }
+}
+
+#[tokio::test]
+async fn data_or_extended_type_one_messages_are_not_discarded_as_good_crc() {
+    let (mut driver, bus) = driver().await;
+    for frame in [vec![0x81, 0x11, 1, 2, 3, 4], vec![0x81, 0x80]] {
+        bus.0.lock().unwrap().push_frame(&frame);
+        let mut buffer = [0; 30];
+        let len = driver.receive(&mut buffer).await.unwrap();
+        assert_eq!(&buffer[..len], &frame);
+    }
+}
+
+#[tokio::test]
+async fn non_sop_tokens_and_undersized_output_flush_only_the_current_rx_queue() {
+    let (mut driver, bus) = driver().await;
+    {
+        let mut m = bus.0.lock().unwrap();
+        m.push_frame(&[0x43, 0x03]);
+        m.fifo[0] = 0xc0; // SOP', not supported by this sink PHY.
+    }
+    assert!(matches!(
+        driver.receive(&mut [0; 30]).await,
+        Err(DriverRxError::Discarded)
+    ));
+    assert!(bus.0.lock().unwrap().fifo.is_empty());
+    bus.0.lock().unwrap().push_frame(&[0x81, 0x11, 1, 2, 3, 4]);
+    assert!(matches!(
+        driver.receive(&mut [0; 2]).await,
+        Err(DriverRxError::Discarded)
+    ));
+    let mut buffer = [0; 2];
+    bus.0.lock().unwrap().push_frame(&[0x43, 0x03]);
+    assert_eq!(driver.receive(&mut buffer).await.unwrap(), 2);
+    assert_eq!(buffer, [0x43, 0x03]);
 }
