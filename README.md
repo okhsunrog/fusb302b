@@ -6,6 +6,27 @@ The driver is designed to work as a PHY (physical layer) driver for a higher-lev
 
 This project also serves as a real-world example of using the powerful [diondokter/device-driver](https://github.com/diondokter/device-driver) toolkit to create robust, type-safe peripheral drivers from a simple DDSL definition.
 
+## Hardware validation
+
+Tested on real hardware in **[pinecil-rs](https://github.com/okhsunrog/pinecil-rs)**,
+Rust/Embassy firmware for Pinecil V2 (BL706), using the `usbpd` 3.1.0 policy engine.
+The FUSB302B shares an I2C bus with the OLED at a nominal 300 kHz and uses its
+active-low INT_N pin for asynchronous notifications.
+
+Validated sink operation includes:
+
+- SPR negotiation at 5 V and 20 V.
+- EPR entry, chunked source capabilities and a 28 V contract with a 3 A limit.
+- Repeated EPR KeepAlive/KeepAliveAck exchanges and automatic renegotiation
+  after source-driven power resets. A three-minute capture recorded 472
+  KeepAlive/Ack pairs and 180,000 consecutive voltage samples without gaps.
+
+EPR policy and message assembly are provided by `usbpd`; this driver transports
+the PD frames. Pinecil leaves the FUSB302B VBUS sense pin disconnected, so these
+tests also exercise the external-detector constructor. The heater was off during
+validation. See the project's [hardware results and traces](https://github.com/okhsunrog/pinecil-rs/blob/main/docs/epr-bringup.md)
+for the test setup and measured scope.
+
 ## Features
 
 *   **`async`/.await**: Fully asynchronous, non-blocking operation suitable for use with executors like `embassy`.
