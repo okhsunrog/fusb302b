@@ -16,6 +16,7 @@ struct Model {
     tx_event: u8,
     tx_good_crc: bool,
     stall_fifo_reset: bool,
+    frame_on_auto_crc: Option<Vec<u8>>,
 }
 
 impl Default for Model {
@@ -31,6 +32,7 @@ impl Default for Model {
             tx_event: 4,
             tx_good_crc: false,
             stall_fifo_reset: false,
+            frame_on_auto_crc: None,
         }
     }
 }
@@ -90,6 +92,15 @@ impl Model {
         for (offset, &b) in data.iter().enumerate() {
             let reg = usize::from(address) + offset;
             self.registers[reg] = b;
+            if reg == 3
+                && b & 4 != 0
+                && let Some(frame) = self.frame_on_auto_crc.take()
+            {
+                self.push_frame(&frame);
+            }
+            if reg == 0x0c && b & 2 != 0 {
+                self.fifo.clear();
+            }
             if reg == 7 && b & 4 != 0 {
                 self.fifo.clear();
             }
@@ -160,6 +171,19 @@ async fn driver() -> (Fusb302b<Bus, Infallible, (), SilentIrq>, Bus) {
 }
 
 #[tokio::test]
+async fn initialization_does_not_flush_a_packet_it_has_already_acknowledged() {
+    let bus = Bus::default();
+    let frame = [0xa1, 0x11, 0x2c, 0x91, 0x01, 0x27];
+    bus.0.lock().unwrap().frame_on_auto_crc = Some(frame.to_vec());
+    let mut driver = Fusb302b::init_with_vbus_and_interrupt(bus, (), SilentIrq)
+        .await
+        .unwrap();
+    let mut out = [0; 30];
+    assert_eq!(driver.receive(&mut out).await.unwrap(), frame.len());
+    assert_eq!(&out[..frame.len()], &frame);
+}
+
+#[tokio::test]
 async fn skips_good_crc_but_preserves_following_policy_message_and_clears_all_irqs() {
     let (mut driver, bus) = driver().await;
     {
@@ -174,6 +198,7 @@ async fn skips_good_crc_but_preserves_following_policy_message_and_clears_all_ir
     assert_eq!(&buffer[..2], &[0x43, 0x03]);
     let m = bus.0.lock().unwrap();
     assert!(m.fifo.is_empty());
+    assert_eq!(m.reads[0x43], 2, "one FIFO transaction per control frame");
     for r in [0x3e, 0x3f, 0x42] {
         assert!(m.reads[r] > 0);
         assert_eq!(m.registers[r], 0);
@@ -222,6 +247,35 @@ async fn hardware_tx_success_does_not_leak_its_ack_to_the_policy_engine() {
     let mut buffer = [0; 30];
     assert_eq!(driver.receive(&mut buffer).await.unwrap(), 2);
     assert_eq!(&buffer[..2], &[0x46, 0x03]);
+}
+
+#[tokio::test]
+async fn transmit_keeps_the_active_phy_powered_without_extra_power_register_reads() {
+    let (mut driver, bus) = driver().await;
+    let before = bus.0.lock().unwrap().reads[0x0b];
+    driver.transmit(&[0x80, 0]).await.unwrap();
+    let model = bus.0.lock().unwrap();
+    assert_eq!(model.registers[0x0b], 0x0f);
+    assert_eq!(model.reads[0x0b], before);
+}
+
+#[tokio::test]
+async fn reads_one_object_without_consuming_the_following_control_frame() {
+    let (mut driver, bus) = driver().await;
+    let frame = [0x8a, 0x11, 0, 0, 0x54, 1];
+    {
+        let mut model = bus.0.lock().unwrap();
+        model.push_frame(&frame);
+        model.push_frame(&[0x43, 0x03]);
+    }
+    let mut buffer = [0; 30];
+    assert_eq!(driver.receive(&mut buffer).await.unwrap(), frame.len());
+    assert_eq!(&buffer[..frame.len()], &frame);
+    assert_eq!(driver.receive(&mut buffer).await.unwrap(), 2);
+    assert_eq!(&buffer[..2], &[0x43, 0x03]);
+    let model = bus.0.lock().unwrap();
+    assert!(model.fifo.is_empty());
+    assert_eq!(model.reads[0x43], 3);
 }
 
 #[tokio::test]

@@ -16,6 +16,17 @@ This project also serves as a real-world example of using the powerful [diondokt
 
 ## Architecture
 
+The PHY stays fully powered during an active PD session (`POWER=0x0f`). This
+avoids four extra I2C transactions around every transmission. Automatic
+GoodCRC is enabled only after the final initialization reset, so initialization
+cannot reset the receiver after acknowledging a new packet.
+
+Reception reads the seven-byte minimum frame (token, header and CRC) together.
+Control packets require one FIFO transaction; data packets require two. This
+also reduces the time spent draining hardware-generated GoodCRC packets before
+handling a following policy message. Keep synchronous logging and unrelated
+shared-bus traffic out of time-critical PD request/response paths.
+
 This driver demonstrates a clean, layered approach to embedded systems design, glued together by a shared trait:
 
 1.  **Hardware Abstraction (`device-driver`)**: At the lowest level, the `device-driver` crate takes a `device.ddsl` file describing the FUSB302B's registers and generates a safe, low-level API (`FusbLowLevel`). This completely abstracts away the I2C read/write operations and magic numbers associated with register bits.

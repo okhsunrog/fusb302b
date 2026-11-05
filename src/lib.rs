@@ -392,6 +392,13 @@ where
             .write_async(|r| r.set_pd_reset(true))
             .await?;
 
+        // From this point the peer may receive GoodCRC and start its response
+        // timer. Never reset/flush RX after enabling automatic acknowledgements.
+        self.ll
+            .switches_1()
+            .modify_async(|r| r.set_auto_crc(true))
+            .await?;
+
         Ok(())
     }
 
@@ -433,13 +440,13 @@ where
         // Configure switches for the selected CC line
         match selected_cc {
             CcPin::Cc1 => {
-                // TX on CC1, AUTO_CRC enabled
+                // Select TX on CC1; enable AUTO_CRC after the final PD reset.
                 self.ll
                     .switches_1()
                     .write_async(|r| {
                         r.set_txcc_1(true);
                         r.set_txcc_2(false);
-                        r.set_auto_crc(true);
+                        r.set_auto_crc(false);
                     })
                     .await?;
                 // Measure CC1
@@ -454,13 +461,13 @@ where
                     .await?;
             }
             CcPin::Cc2 => {
-                // TX on CC2, AUTO_CRC enabled
+                // Select TX on CC2; enable AUTO_CRC after the final PD reset.
                 self.ll
                     .switches_1()
                     .write_async(|r| {
                         r.set_txcc_1(false);
                         r.set_txcc_2(true);
-                        r.set_auto_crc(true);
+                        r.set_auto_crc(false);
                     })
                     .await?;
                 // Measure CC2
@@ -597,12 +604,6 @@ where
             .modify_async(|r| r.set_tx_flush(true))
             .await
             .map_err(|_| DriverTxError::Discarded)?;
-        self.ll
-            .power()
-            .modify_async(|r| r.set_pwr_3_internal_oscillator_enable(true))
-            .await
-            .map_err(|_| DriverTxError::Discarded)?;
-
         let fifo_result = async {
             let mut fifo_buffer = [0u8; 40];
             let mut pos = 0;
@@ -628,14 +629,7 @@ where
         }
         .await;
 
-        if fifo_result.is_err() {
-            self.ll
-                .power()
-                .modify_async(|r| r.set_pwr_3_internal_oscillator_enable(false))
-                .await
-                .ok();
-            return Err(DriverTxError::Discarded);
-        }
+        fifo_result.map_err(|_| DriverTxError::Discarded)?;
 
         // With hardware auto-retry (up to 3 attempts), we need more time than the original 5ms
         let deadline = Instant::now() + Duration::from_millis(15);
@@ -671,11 +665,9 @@ where
             let _ = with_deadline(deadline, self.int_pin.wait_for_interrupt()).await;
         }
 
-        self.ll
-            .power()
-            .modify_async(|r| r.set_pwr_3_internal_oscillator_enable(false))
-            .await
-            .ok();
+        // Initialization powers the PHY for an active PD session. Keep it in
+        // that state: toggling POWER around every packet adds four I2C
+        // transactions to timing-critical request/response exchanges.
         tx_result
     }
 
@@ -727,7 +719,10 @@ where
     E: core::fmt::Debug,
 {
     async fn read_frame(&mut self, buffer: &mut [u8]) -> Result<usize, DriverRxError> {
-        let mut prefix = [0u8; 3];
+        // Every complete frame has at least token + header + CRC (7 bytes).
+        // Read that minimum together so control packets, including the
+        // hardware retry engine's GoodCRC, need only one FIFO transaction.
+        let mut prefix = [0u8; 7];
         self.ll
             .fifo()
             .read_async(&mut prefix)
@@ -762,15 +757,19 @@ where
         }
 
         buffer[0..2].copy_from_slice(&header_buf);
-        // Read the payload and trailing CRC in one transaction. The PHY
-        // already validated the CRC; only payload bytes reach the caller.
-        let mut payload_crc = [0u8; 32];
-        self.ll
-            .fifo()
-            .read_async(&mut payload_crc[..payload_len + 4])
-            .await
-            .map_err(|_| DriverRxError::Discarded)?;
-        buffer[2..total_len].copy_from_slice(&payload_crc[..payload_len]);
+        if payload_len != 0 {
+            buffer[2..6].copy_from_slice(&prefix[3..7]);
+            // The first four payload bytes were part of the minimum read.
+            // Remaining payload + CRC has exactly payload_len bytes. Never
+            // read beyond the frame into a following queued packet.
+            let mut tail = [0u8; 28];
+            self.ll
+                .fifo()
+                .read_async(&mut tail[..payload_len])
+                .await
+                .map_err(|_| DriverRxError::Discarded)?;
+            buffer[6..total_len].copy_from_slice(&tail[..payload_len - 4]);
+        }
 
         Ok(total_len)
     }
