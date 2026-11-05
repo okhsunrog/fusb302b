@@ -1,3 +1,12 @@
+//! Async FUSB302B sink PHY implementing [`usbpd_traits::Driver`].
+//!
+//! [`Fusb302b`] provides initialization, hardware GoodCRC/retries and FIFO
+//! transport. A separate policy engine owns voltage selection and PD state.
+//! Use [`Fusb302b::init_with_vbus_and_interrupt`] when the VBUS sense pin is
+//! disconnected, and provide an external detector or the documented `()` bypass.
+//! See the [README](https://github.com/okhsunrog/fusb302b#readme) for integration
+//! examples and [design notes](https://github.com/okhsunrog/fusb302b/blob/main/docs/design.md)
+//! for interrupt, framing and timing invariants.
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
 #[macro_use]
@@ -54,6 +63,12 @@ pub enum FusbError<I2cErr> {
     /// A write exceeds the transport's fixed software buffer.
     #[error("Data length exceeds internal buffer size for I2C transaction")]
     LenExceedsBuffer,
+    /// The device reports a hardware version other than the supported A/B/C.
+    #[error("Unsupported FUSB302B hardware version {0:#x}")]
+    UnsupportedVersion(u8),
+    /// Neither CC pin indicates an attached source during initialization.
+    #[error("No source detected on either CC pin")]
+    NoCcDetected,
 }
 
 /// Trait for custom VBUS detection. Implement this when VBUS is not
@@ -227,8 +242,8 @@ where
         // Check that we get a valid known version (A, B, or C)
         match device_id.version_id() {
             Fusb302Version::VersionA | Fusb302Version::VersionB | Fusb302Version::VersionC => {}
-            Fusb302Version::UnknownOrFutureVersion(_) => {
-                return Err(FusbError::LenExceedsBuffer); // TODO: add proper error variant
+            Fusb302Version::UnknownOrFutureVersion(version) => {
+                return Err(FusbError::UnsupportedVersion(version));
             }
         }
 
@@ -309,6 +324,10 @@ where
         Timer::after(CC_MEASUREMENT_SETTLE).await;
 
         let cc2 = bc_lvl_to_u8(self.ll.status_0().read_async().await?.bc_lvl());
+
+        if cc1 == 0 && cc2 == 0 {
+            return Err(FusbError::NoCcDetected);
+        }
 
         // Select the CC line with higher voltage (indicates connection)
         let selected_cc = if cc1 > cc2 { CcPin::Cc1 } else { CcPin::Cc2 };

@@ -6,7 +6,7 @@ use std::{
 };
 
 use embedded_hal_async::i2c::{ErrorType, I2c, Operation};
-use fusb302b::{Fusb302b, InterruptPin};
+use fusb302b::{Fusb302b, FusbError, InterruptPin};
 use usbpd_traits::{Driver, DriverRxError, DriverTxError};
 
 struct Model {
@@ -18,6 +18,7 @@ struct Model {
     stall_fifo_reset: bool,
     frame_on_auto_crc: Option<Vec<u8>>,
     tx_frames: Vec<Vec<u8>>,
+    cc_levels: [u8; 2],
 }
 
 impl Default for Model {
@@ -35,6 +36,7 @@ impl Default for Model {
             stall_fifo_reset: false,
             frame_on_auto_crc: None,
             tx_frames: Vec::new(),
+            cc_levels: [2, 0],
         }
     }
 }
@@ -63,9 +65,9 @@ impl Model {
                 // Select CC1; VBUS sense stays low even though the board is powered.
                 0x40 => {
                     if self.registers[2] & 4 != 0 {
-                        2
+                        self.cc_levels[0]
                     } else {
-                        0
+                        self.cc_levels[1]
                     }
                 }
                 0x41 => {
@@ -460,4 +462,45 @@ async fn non_sop_tokens_and_undersized_output_flush_only_the_current_rx_queue() 
     bus.0.lock().unwrap().push_frame(&[0x43, 0x03]);
     assert_eq!(driver.receive(&mut buffer).await.unwrap(), 2);
     assert_eq!(buffer, [0x43, 0x03]);
+}
+
+#[tokio::test]
+async fn initialization_reports_the_unsupported_hardware_version() {
+    let bus = Bus::default();
+    bus.0.lock().unwrap().registers[1] = 0xf1;
+    assert!(matches!(
+        Fusb302b::init(bus).await,
+        Err(FusbError::UnsupportedVersion(15))
+    ));
+}
+
+#[tokio::test]
+async fn initialization_requires_a_source_before_enabling_acknowledgements() {
+    let bus = Bus::default();
+    bus.0.lock().unwrap().cc_levels = [0, 0];
+    assert!(matches!(
+        Fusb302b::init_with_vbus_and_interrupt(bus.clone(), (), SilentIrq).await,
+        Err(FusbError::NoCcDetected)
+    ));
+    assert_eq!(bus.0.lock().unwrap().registers[3] & 4, 0);
+}
+
+#[tokio::test]
+async fn constructors_select_either_cc_orientation_and_preserve_good_crc_revision_two() {
+    let cc1 = Bus::default();
+    Fusb302b::init(cc1.clone()).await.unwrap();
+    assert_eq!(cc1.0.lock().unwrap().registers[2], 0x07);
+    assert_eq!(cc1.0.lock().unwrap().registers[3], 0x25);
+
+    let cc2 = Bus::default();
+    cc2.0.lock().unwrap().cc_levels = [0, 2];
+    Fusb302b::init_with_interrupt_pin(cc2.clone(), SilentIrq)
+        .await
+        .unwrap();
+    assert_eq!(cc2.0.lock().unwrap().registers[2], 0x0b);
+    assert_eq!(cc2.0.lock().unwrap().registers[3], 0x26);
+
+    Fusb302b::init_with_vbus_detect(Bus::default(), ())
+        .await
+        .unwrap();
 }
