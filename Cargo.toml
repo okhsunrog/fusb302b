@@ -10,7 +10,7 @@ keywords = ["embedded-hal-driver", "async", "no-std", "usb-pd", "fusb302b"]
 categories = ["embedded", "no-std", "no-std::no-alloc", "hardware-support"]
 readme = "README.md"
 documentation = "https://docs.rs/fusb302b"
-include = ["/src/**", "/device.ddsl", "/build.rs", "/README.md", "/CHANGELOG.md", "/docs/**", "/LICENSE-*"]
+include = ["/src/**", "/tests/**", "/device.ddsl", "/build.rs", "/README.md", "/CHANGELOG.md", "/docs/**", "/LICENSE-*"]
 
 [lib]
 harness = false # do not use the built-in cargo test harness -> resolve rust-analyzer errors

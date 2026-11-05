@@ -249,7 +249,8 @@ where
             }
         }
 
-        // Turn on all power
+        // Keep the PHY powered for the active session. Toggling POWER around
+        // each transmission adds four I2C transactions to the response path.
         self.ll
             .power()
             .write_async(|r| {
@@ -387,7 +388,7 @@ where
         Ok(Status1::from([status1]))
     }
 
-    async fn reset_fifos(&mut self) -> Result<(), FusbError<E>> {
+    async fn reset_pd_and_fifos(&mut self) -> Result<(), FusbError<E>> {
         self.ll
             .control_0()
             .modify_async(|r| r.set_tx_flush(true))
@@ -435,7 +436,7 @@ where
     }
 
     async fn transmit_hard_reset(&mut self) -> Result<(), DriverTxError> {
-        self.reset_fifos()
+        self.reset_pd_and_fifos()
             .await
             .map_err(|_| DriverTxError::Discarded)?;
         self.ll
@@ -468,7 +469,7 @@ where
             .await
             .map_err(|_| DriverTxError::Discarded)?;
         if self.events.hard_reset {
-            self.reset_fifos()
+            self.reset_pd_and_fifos()
                 .await
                 .map_err(|_| DriverTxError::Discarded)?;
             return Err(DriverTxError::HardReset);
@@ -490,42 +491,31 @@ where
 
         // Allow the initial attempt and two hardware retries to complete.
         let deadline = Instant::now() + TX_COMPLETION_TIMEOUT;
-        let mut tx_result = Err(DriverTxError::Discarded);
-
         loop {
             self.read_events()
                 .await
                 .map_err(|_| DriverTxError::Discarded)?;
             if self.events.hard_reset {
-                self.reset_fifos()
+                self.reset_pd_and_fifos()
                     .await
                     .map_err(|_| DriverTxError::Discarded)?;
-                tx_result = Err(DriverTxError::HardReset);
-                break;
+                return Err(DriverTxError::HardReset);
             }
             if core::mem::take(&mut self.events.tx_sent) {
-                tx_result = Ok(());
-                break;
+                return Ok(());
             }
             if core::mem::take(&mut self.events.retry_fail) {
                 // Hardware auto-retry exhausted all attempts without receiving GoodCRC
-                tx_result = Err(DriverTxError::Discarded);
-                break;
+                return Err(DriverTxError::Discarded);
             }
             if core::mem::take(&mut self.events.collision) {
-                tx_result = Err(DriverTxError::Discarded);
-                break;
+                return Err(DriverTxError::Discarded);
             }
             if Instant::now() >= deadline {
-                break;
+                return Err(DriverTxError::Discarded);
             }
             let _ = with_deadline(deadline, self.int_pin.wait_for_interrupt()).await;
         }
-
-        // Initialization powers the PHY for an active PD session. Keep it in
-        // that state: toggling POWER around every packet adds four I2C
-        // transactions to timing-critical request/response exchanges.
-        tx_result
     }
 
     async fn receive(&mut self, buffer: &mut [u8]) -> Result<usize, DriverRxError> {
@@ -539,7 +529,7 @@ where
                 .await
                 .map_err(|_| DriverRxError::Discarded)?;
             if self.events.hard_reset {
-                self.reset_fifos()
+                self.reset_pd_and_fifos()
                     .await
                     .map_err(|_| DriverRxError::Discarded)?;
                 return Err(DriverRxError::HardReset);
@@ -619,16 +609,16 @@ where
             let first_payload = &prefix[RX_PAYLOAD_OFFSET..];
             let remaining_payload_start = HEADER_LEN + first_payload.len();
             buffer[HEADER_LEN..remaining_payload_start].copy_from_slice(first_payload);
-            // The first four payload bytes were part of the minimum read.
-            // Remaining payload + CRC has exactly payload_len bytes. Never
-            // read beyond the frame into a following queued packet.
+            // Consume only this frame's remaining payload and CRC. Reading
+            // farther would steal the next packet's SOP token.
+            let remaining_payload_len = payload_len - first_payload.len();
+            let tail_read_len = remaining_payload_len + CRC_LEN;
             let mut tail = [0u8; MAX_PAYLOAD_LEN];
             self.ll
                 .fifo()
-                .read_async(&mut tail[..payload_len])
+                .read_async(&mut tail[..tail_read_len])
                 .await
                 .map_err(|_| DriverRxError::Discarded)?;
-            let remaining_payload_len = payload_len - CRC_LEN;
             buffer[remaining_payload_start..total_len]
                 .copy_from_slice(&tail[..remaining_payload_len]);
         }
