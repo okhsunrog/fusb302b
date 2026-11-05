@@ -1,10 +1,15 @@
 # FUSB302B Driver for USB Power Delivery
 
+[![Crates.io](https://img.shields.io/crates/v/fusb302b.svg)](https://crates.io/crates/fusb302b)
+[![Docs.rs](https://docs.rs/fusb302b/badge.svg)](https://docs.rs/fusb302b)
+[![CI](https://github.com/okhsunrog/fusb302b/actions/workflows/ci.yml/badge.svg)](https://github.com/okhsunrog/fusb302b/actions/workflows/ci.yml)
+
 This crate provides an `async` driver for the ONSEMI [FUSB302B](https://www.onsemi.com/products/interfaces/usb-type-c-and-power-delivery-controllers/fusb302b), a programmable USB Type-C Controller with Power Delivery (PD).
 
 The driver is designed to work as a PHY (physical layer) driver for a higher-level USB-PD Policy Engine. It achieves this by implementing the `Driver` trait from the **[usbpd-traits](https://crates.io/crates/usbpd-traits)** crate, making it directly compatible with consumers of that trait, such as the [elagil/usbpd](https://github.com/elagil/usbpd) policy engine.
 
-This project also serves as a real-world example of using the powerful [diondokter/device-driver](https://github.com/diondokter/device-driver) toolkit to create robust, type-safe peripheral drivers from a simple DDSL definition.
+Registers and fields are generated from `device.ddsl` using
+[diondokter/device-driver](https://github.com/diondokter/device-driver).
 
 ## Hardware validation
 
@@ -32,8 +37,8 @@ for the test setup and measured scope.
 *   **`async`/.await**: Fully asynchronous, non-blocking operation suitable for use with executors like `embassy`.
 *   **PHY Driver**: Implements the `usbpd_traits::Driver` trait, providing a standard interface for sending and receiving USB-PD packets.
 *   **Register-Safe**: All register access is defined in a clear `device.ddsl` file and generated at compile time by the `device-driver` crate, preventing illegal register access and providing a type-safe API.
-*   **Robust**: Correctly handles low-level hardware interactions, including FIFO management, interrupt polling, and token-based packet transmission as specified by the FUSB302B datasheet.
-*   **Minimal and Focused**: The driver focuses solely on its role as a PHY, leaving all protocol logic, timing, and policy decisions to a higher-level library.
+*   **FIFO and IRQ handling**: Packet coding, read-to-clear interrupt servicing and hardware retry/acknowledgement handling.
+*   **Policy-independent**: Voltage selection, EPR state and message reassembly stay in the policy engine; the driver owns PHY operations and their waiting budgets.
 
 ## Architecture
 
@@ -48,71 +53,37 @@ also reduces the time spent draining hardware-generated GoodCRC packets before
 handling a following policy message. Keep synchronous logging and unrelated
 shared-bus traffic out of time-critical PD request/response paths.
 
-This driver demonstrates a clean, layered approach to embedded systems design, glued together by a shared trait:
-
-1.  **Hardware Abstraction (`device-driver`)**: At the lowest level, the `device-driver` crate takes a `device.ddsl` file describing the FUSB302B's registers and generates a safe, low-level API (`FusbLowLevel`). This completely abstracts away the I2C read/write operations and magic numbers associated with register bits.
-
-2.  **PHY Driver (`Fusb302b`)**: This is the core of this crate. The `Fusb302b` struct wraps the generated low-level API and implements the `usbpd_traits::Driver` trait. Its sole responsibility is to translate the policy engine's high-level commands (e.g., "transmit this packet") into the specific sequence of operations required by the FUSB302B hardware.
-
-3.  **Policy Engine (`usbpd`)**: A separate, higher-level crate that contains the entire USB-PD protocol state machine. It is generic over any type that implements `usbpd_traits::Driver`, allowing it to consume this driver to interact with the physical world.
+The implementation separates I2C transport (`src/interface.rs`), packet and
+FIFO coding (`src/packet.rs`), and PHY sequencing (`src/lib.rs`). Named lengths
+and timing budgets describe their purpose; raw register bits are decoded through
+the DDSL-generated fieldsets. See [design notes](docs/design.md) for the required
+ordering, cancellation limits, CRC handling and GoodCRC revision rules.
 
 ## Usage
 
-This driver is not intended to be used standalone. It should be initialized and then passed to a consumer that requires a `usbpd_traits::Driver`, such as the `usbpd` Sink Policy Engine.
+Add the published driver to your application:
 
-Here is a brief example of how to set up the stack in an `embassy` application:
-
-```rust
-use embassy_executor::Spawner;
-use your_hal::i2c::I2c; // Your specific HAL for I2C
-
-// This crate
-use fusb302b::Fusb302b; 
-
-// The USB-PD policy engine crate and its traits
-use usbpd::{
-    sink::{device_policy_manager::DevicePolicyManager, policy_engine::Sink},
-    timers::Timer as PdTimer,
-};
-use usbpd_traits::Driver; // The trait our driver implements
-
-// 1. Implement the required timer and DPM traits for the policy engine...
-struct AppTimer;
-impl PdTimer for AppTimer { /* ... */ }
-
-struct MyDevicePolicyManager;
-impl DevicePolicyManager for MyDevicePolicyManager { /* ... */ }
-
-
-#[embassy_executor::main]
-async fn main(_spawner: Spawner) {
-    // Initialize your hardware peripherals
-    let p = Peripherals::take();
-    let i2c = I2c::new(p.I2C1, ...);
-
-    // 1. Instantiate and initialize your FUSB302B driver
-    let fusb_driver = match Fusb302b::init(i2c).await {
-        Ok(driver) => driver,
-        Err(e) => {
-            error!("Failed to initialize FUSB302B: {:?}", e);
-            return;
-        }
-    };
-
-    // 2. Instantiate your application's policy manager
-    let dpm = MyDevicePolicyManager;
-
-    // 3. Instantiate the policy engine with your driver, timer, and DPM
-    let mut policy_engine = Sink::<_, AppTimer, _>::new(fusb_driver, dpm);
-
-    info!("Starting USB-PD Policy Engine...");
-
-    // 4. Run the policy engine forever
-    if let Err(e) = policy_engine.run().await {
-        error!("Policy engine exited with error: {:?}", e);
-    }
-}
+```sh
+cargo add fusb302b@0.2.0
 ```
+
+The four constructors cover polling/IRQ operation and internal/external VBUS
+sensing. Initialization requires an attached source on CC1 or CC2; unsupported
+hardware versions return `FusbError::UnsupportedVersion`, and no detected
+source returns `FusbError::NoCcDetected`. After initialization, pass the driver
+to a policy engine implementing the other side of `usbpd_traits::Driver`.
+
+For example, with your HAL's I2C and active-low INT_N pin already initialized:
+
+```rust,ignore
+use fusb302b::{Fusb302b, GpioInterrupt};
+
+let driver = Fusb302b::init_with_interrupt_pin(i2c, GpioInterrupt(int_n)).await?;
+// Pass `driver` to the application's usbpd policy engine.
+```
+
+See the [Pinecil integration](https://github.com/okhsunrog/pinecil-rs/blob/main/src/pd.rs)
+for a complete Embassy application using `usbpd` and external VBUS detection.
 
 ### Boards without the FUSB302 VBUS sense connection
 
@@ -146,9 +117,24 @@ consumes it without forwarding it to the policy engine, preserving subsequent
 Accept/PS_RDY/data frames. GPIO waits in RX/TX/hard-reset operations are bounded
 by their operation deadline, including when no interrupt ever arrives.
 
-Host regression tests emulate FIFO contents, read-to-clear registers, missing
-IRQs, stale TX completion and hard reset. Run `cargo test --test driver` and
-check `log` and `defmt` separately; these logging features are mutually exclusive.
+## Checks
+
+```sh
+bash tools/check.sh
+```
+
+CI runs formatting, host regression tests and Clippy for the default, `log`,
+`defmt`, `std`, `std,log` and `std,defmt` feature combinations. It checks `no_std`
+on `thumbv6m-none-eabi` and `riscv32imc-unknown-none-elf`, builds documentation
+with warnings denied, and verifies the publishable package. `log` and `defmt`
+are mutually exclusive. Install those two Rust targets to run the full script
+locally; `cargo test --locked --test driver` runs just the host regressions.
+
+The tests emulate FIFO traffic, read-to-clear interrupts, missing IRQs, stale TX
+completion, reset cleanup, CC orientation and initialization errors. They check
+wire coding and all PD object counts, including a queued packet after each frame.
+Hardware integration results are recorded separately from these host checks.
+See [CHANGELOG.md](CHANGELOG.md) for the 0.2.0 migration notes.
 
 ## Acknowledgements
 

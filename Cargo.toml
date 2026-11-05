@@ -1,6 +1,6 @@
 [package]
 name = "fusb302b"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A driver for the FUSB302B USB Type-C PD controller implementing usbpd-traits (uses device-driver crate)"
 authors = ["Danila Gornushko <me@okhsunrog.dev>"]
@@ -10,6 +10,7 @@ keywords = ["embedded-hal-driver", "async", "no-std", "usb-pd", "fusb302b"]
 categories = ["embedded", "no-std", "no-std::no-alloc", "hardware-support"]
 readme = "README.md"
 documentation = "https://docs.rs/fusb302b"
+include = ["/src/**", "/device.ddsl", "/build.rs", "/README.md", "/CHANGELOG.md", "/docs/**", "/LICENSE-*"]
 
 [lib]
 harness = false # do not use the built-in cargo test harness -> resolve rust-analyzer errors
@@ -20,7 +21,6 @@ bench = false
 embedded-hal-async = "1.0.0"
 defmt = { version = "1.2.0", optional = true }
 log = { version = "0.4.35", optional = true }
-# heapless = { version = "0.8", features = ["defmt-03"] }
 embassy-time = "0.5.1"
 usbpd-traits = "2.0.0"
 device-driver = { version = "2.2.0", default-features = false, features = ["macros"] }

@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Tests, no_std, docs and package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust and embedded targets
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --target thumbv6m-none-eabi,riscv32imc-unknown-none-elf
+          rustup default stable
+      - name: Check driver and release package
+        run: bash tools/check.sh

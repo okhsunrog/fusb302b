@@ -9,8 +9,8 @@
 //! for interrupt, framing and timing invariants.
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
 
-#[macro_use]
-pub(crate) mod fmt;
+#[cfg(all(feature = "defmt", feature = "log"))]
+compile_error!("You may not enable both `defmt` and `log` features.");
 
 mod interface;
 mod packet;
@@ -135,6 +135,8 @@ impl<P: embedded_hal_async::digital::Wait> InterruptPin for GpioInterrupt<P> {
 /// `V` selects external VBUS detection and `I` selects IRQ waiting. Their `()`
 /// defaults mean an internal VBUS check and polling respectively. Initialization
 /// selects CC once; dynamic attachment/orientation tracking is not provided.
+/// Constructors return [`FusbError::NoCcDetected`] when neither pin indicates
+/// a source, or [`FusbError::UnsupportedVersion`] for an unknown hardware version.
 pub struct Fusb302b<I2CBus, E, V = (), I = ()>
 where
     I2CBus: I2c<Error = E>,
