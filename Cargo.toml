@@ -1,6 +1,6 @@
 [package]
 name = "fusb302b"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 description = "A driver for the FUSB302B USB Type-C PD controller implementing usbpd-traits (uses device-driver crate)"
 authors = ["Danila Gornushko <me@okhsunrog.dev>"]

@@ -1,11 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
 
 - Add the `fault-injection` feature for testing PD analysers and partners:
   `transmit_with_corrupt_crc` sends an SOP message with its CRC inverted (no
   JAM_CRC token), and `transmit_cable_reset` writes the Cable Reset ordered
-  set as FIFO tokens. Neither is for production sinks.
+  set as FIFO tokens. Neither is for production sinks. Checked on a Pinecil
+  V2 with a KM003C between it and a 28 V EPR source: the source acknowledged
+  none of the corrupt frames, and the meter recorded each Cable Reset three
+  times (the PHY's automatic retries).
 
 ## 0.2.0
 
