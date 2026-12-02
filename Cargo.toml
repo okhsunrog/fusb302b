@@ -31,6 +31,9 @@ default = []
 std = ["thiserror/std"]
 log = ["dep:log"]
 defmt = ["dep:defmt", "embedded-hal-async/defmt-03", "device-driver/defmt"]
+# Deliberately malformed signals (corrupt CRC, Cable Reset) for testing
+# PD analysers and partners. Not for production sinks.
+fault-injection = []
 
 [dev-dependencies]
 critical-section = { version = "1.2.0", features = ["std"] }

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Add the `fault-injection` feature for testing PD analysers and partners:
+  `transmit_with_corrupt_crc` sends an SOP message with its CRC inverted (no
+  JAM_CRC token), and `transmit_cable_reset` writes the Cable Reset ordered
+  set as FIFO tokens. Neither is for production sinks.
+
 ## 0.2.0
 
 - Name packet sizes, FIFO tokens, header fields and driver timing budgets.

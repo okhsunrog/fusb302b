@@ -32,6 +32,9 @@ const CC_MEASUREMENT_SETTLE: Duration = Duration::from_millis(10);
 const IRQ_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const TX_COMPLETION_TIMEOUT: Duration = Duration::from_millis(15);
 const HARD_RESET_TIMEOUT: Duration = Duration::from_millis(5);
+// Preamble (64 bits) and four K-codes (20 bits) at 300 kbit/s, rounded up.
+#[cfg(feature = "fault-injection")]
+const CABLE_RESET_DURATION: Duration = Duration::from_millis(1);
 const RX_POLL_TIMEOUT: Duration = Duration::from_millis(20);
 // STATUS0A..INTERRUPT, including all three read-to-clear interrupt registers.
 const STATUS_SNAPSHOT_LEN: usize = 7;
@@ -388,6 +391,25 @@ where
         Ok(Status1::from([status1]))
     }
 
+    /// Drop stale completion events, flush the TX FIFO and write one frame,
+    /// whose trailing TXON starts the transmission.
+    async fn start_transmission(&mut self, frame: &[u8]) -> Result<(), DriverTxError> {
+        // Completion from a previous cancelled/failed transmission is stale.
+        self.events.tx_sent = false;
+        self.events.retry_fail = false;
+        self.events.collision = false;
+        self.ll
+            .control_0()
+            .modify_async(|r| r.set_tx_flush(true))
+            .await
+            .map_err(|_| DriverTxError::Discarded)?;
+        self.ll
+            .fifo()
+            .write_all_async(frame)
+            .await
+            .map_err(|_| DriverTxError::Discarded)
+    }
+
     async fn reset_pd_and_fifos(&mut self) -> Result<(), FusbError<E>> {
         self.ll
             .control_0()
@@ -402,6 +424,62 @@ where
             .write_async(|r| r.set_pd_reset(true))
             .await?;
         self.events = Events::default();
+        Ok(())
+    }
+}
+
+/// Deliberately malformed traffic for testing PD analysers and partners.
+///
+/// These signals break the protocol on purpose; a sink that sends them is not
+/// compliant. Hold off the policy engine while using them.
+#[cfg(feature = "fault-injection")]
+impl<I2CBus, E, V, I> Fusb302b<I2CBus, E, V, I>
+where
+    I2CBus: I2c<Error = E> + 'static,
+    E: core::fmt::Debug,
+    V: VbusDetect,
+    I: InterruptPin,
+{
+    /// Transmit `message` (header and up to six data objects) on SOP with the
+    /// bitwise inverse of its CRC, so every receiver discards it.
+    ///
+    /// No partner acknowledges such a frame, so the PHY's hardware retries run
+    /// out; that is the expected outcome and returns `Ok`. A Hard Reset
+    /// received meanwhile returns [`DriverTxError::HardReset`].
+    pub async fn transmit_with_corrupt_crc(&mut self, message: &[u8]) -> Result<(), DriverTxError> {
+        let frame = TxFrame::with_corrupt_crc(message).ok_or(DriverTxError::Discarded)?;
+        self.start_transmission(frame.as_bytes()).await?;
+        let deadline = Instant::now() + TX_COMPLETION_TIMEOUT;
+        loop {
+            self.read_events()
+                .await
+                .map_err(|_| DriverTxError::Discarded)?;
+            if self.events.hard_reset {
+                self.reset_pd_and_fifos()
+                    .await
+                    .map_err(|_| DriverTxError::Discarded)?;
+                return Err(DriverTxError::HardReset);
+            }
+            let finished = core::mem::take(&mut self.events.retry_fail)
+                | core::mem::take(&mut self.events.tx_sent)
+                | core::mem::take(&mut self.events.collision);
+            if finished || Instant::now() >= deadline {
+                return Ok(());
+            }
+            let _ = with_deadline(deadline, self.int_pin.wait_for_interrupt()).await;
+        }
+    }
+
+    /// Transmit the Cable Reset ordered set (RST-1, Sync-1, RST-1, Sync-3).
+    ///
+    /// The FUSB302B has no Cable Reset command, so the ordered set is written
+    /// as FIFO tokens (datasheet table 41), the way the chip itself builds a
+    /// Hard Reset from RESET1/RESET2 tokens. Only a DFP that sources VCONN may send Cable Reset;
+    /// other partners should ignore it. No completion interrupt is defined
+    /// for it, so this waits the few hundred microseconds the signal lasts.
+    pub async fn transmit_cable_reset(&mut self) -> Result<(), DriverTxError> {
+        self.start_transmission(&packet::CABLE_RESET_FRAME).await?;
+        Timer::after(CABLE_RESET_DURATION).await;
         Ok(())
     }
 }
@@ -474,20 +552,7 @@ where
                 .map_err(|_| DriverTxError::Discarded)?;
             return Err(DriverTxError::HardReset);
         }
-        // Completion from a previous cancelled/failed transmission is stale.
-        self.events.tx_sent = false;
-        self.events.retry_fail = false;
-        self.events.collision = false;
-        self.ll
-            .control_0()
-            .modify_async(|r| r.set_tx_flush(true))
-            .await
-            .map_err(|_| DriverTxError::Discarded)?;
-        self.ll
-            .fifo()
-            .write_all_async(frame.as_bytes())
-            .await
-            .map_err(|_| DriverTxError::Discarded)?;
+        self.start_transmission(frame.as_bytes()).await?;
 
         // Allow the initial attempt and two hardware retries to complete.
         let deadline = Instant::now() + TX_COMPLETION_TIMEOUT;

@@ -52,6 +52,17 @@ const TX_OFF: u8 = 0xfe;
 const TX_ON: u8 = 0xa1;
 const TX_SUFFIX: [u8; 4] = [JAM_CRC, EOP, TX_OFF, TX_ON];
 const TX_PREFIX_LEN: usize = TX_SOP.len() + PACKSYM_LEN;
+
+#[cfg(feature = "fault-injection")]
+const TX_RESET1: u8 = 0x15;
+#[cfg(feature = "fault-injection")]
+const TX_SYNC3: u8 = 0x1b;
+/// Cable Reset ordered set (USB PD 3.2 section 5.6.5) followed by TXOFF/TXON.
+/// Like Hard Reset it has no EOP.
+#[cfg(feature = "fault-injection")]
+pub(crate) const CABLE_RESET_FRAME: [u8; 6] =
+    [TX_RESET1, TX_SOP1, TX_RESET1, TX_SYNC3, TX_OFF, TX_ON];
+
 const MAX_TX_WRITE_LEN: usize = TX_PREFIX_LEN + MAX_MESSAGE_LEN + TX_SUFFIX.len();
 
 /// One contiguous write containing SOP, PACKSYM, message, CRC/EOP and TXON.
@@ -78,7 +89,48 @@ impl TxFrame {
         Some(frame)
     }
 
+    /// A frame that packs `message` and the inverse of its CRC as data, with
+    /// no JAM_CRC token, so the PHY appends no correct CRC of its own.
+    #[cfg(feature = "fault-injection")]
+    pub(crate) fn with_corrupt_crc(message: &[u8]) -> Option<Self> {
+        // PACKSYM carries at most 30 bytes, four of which are the CRC here.
+        if !(HEADER_LEN..=MAX_MESSAGE_LEN - CRC_LEN).contains(&message.len()) {
+            return None;
+        }
+        let packed = message.len() + CRC_LEN;
+        let mut frame = Self {
+            bytes: [0; MAX_TX_WRITE_LEN],
+            len: TX_PREFIX_LEN + packed + 3,
+        };
+        frame.bytes[..TX_SOP.len()].copy_from_slice(&TX_SOP);
+        frame.bytes[TX_SOP.len()] = PACKSYM | packed as u8;
+        let crc_start = TX_PREFIX_LEN + message.len();
+        frame.bytes[TX_PREFIX_LEN..crc_start].copy_from_slice(message);
+        frame.bytes[crc_start..crc_start + CRC_LEN]
+            .copy_from_slice(&(!crc32(message)).to_le_bytes());
+        frame.bytes[crc_start + CRC_LEN..frame.len].copy_from_slice(&[EOP, TX_OFF, TX_ON]);
+        Some(frame)
+    }
+
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
+}
+
+/// The USB PD CRC (CRC-32, reflected, as section 5.6.2 specifies), sent least
+/// significant byte first.
+#[cfg(feature = "fault-injection")]
+pub(crate) fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
 }

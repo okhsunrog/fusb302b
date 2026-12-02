@@ -39,6 +39,7 @@ for the test setup and measured scope.
 *   **Register-Safe**: All register access is defined in a clear `device.ddsl` file and generated at compile time by the `device-driver` crate, preventing illegal register access and providing a type-safe API.
 *   **FIFO and IRQ handling**: Packet coding, read-to-clear interrupt servicing and hardware retry/acknowledgement handling.
 *   **Policy-independent**: Voltage selection, EPR state and message reassembly stay in the policy engine; the driver owns PHY operations and their waiting budgets.
+*   **Fault injection** (`fault-injection` feature, testing only): send an SOP message with a corrupt CRC or the Cable Reset ordered set, for exercising PD analysers and partners.
 
 ## Architecture
 

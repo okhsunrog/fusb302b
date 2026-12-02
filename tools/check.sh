@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cargo fmt --all --check
-for features in "" log defmt std std,log std,defmt; do
+for features in "" log defmt std std,log std,defmt std,fault-injection log,fault-injection; do
     cargo test --locked --test driver --no-default-features --features "$features"
     cargo clippy --locked --all-targets --no-default-features --features "$features" -- -D warnings
 done

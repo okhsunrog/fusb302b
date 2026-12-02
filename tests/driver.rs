@@ -504,3 +504,59 @@ async fn constructors_select_either_cc_orientation_and_preserve_good_crc_revisio
         .await
         .unwrap();
 }
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn corrupt_crc_frame_packs_the_inverted_crc_without_jam_crc() {
+    let (mut driver, bus) = driver().await;
+    // No GoodCRC: hardware retries run out, which is the expected outcome.
+    bus.0.lock().unwrap().tx_event = 0x10;
+    driver
+        .transmit_with_corrupt_crc(&[0x87, 0x00])
+        .await
+        .unwrap();
+    let m = bus.0.lock().unwrap();
+    // Get_Source_Cap, whose CRC-32 is 0x351b1c73 (zlib.crc32), sent inverted.
+    assert_eq!(
+        m.tx_frames,
+        [vec![
+            0x12, 0x12, 0x12, 0x13, 0x86, 0x87, 0x00, 0x8c, 0xe3, 0xe4, 0xca, 0x14, 0xfe, 0xa1
+        ]]
+    );
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn corrupt_crc_rejects_messages_that_leave_no_room_for_the_crc() {
+    let (mut driver, bus) = driver().await;
+    for message in [&[0x87][..], &[0x5a; 27][..]] {
+        assert!(matches!(
+            driver.transmit_with_corrupt_crc(message).await,
+            Err(DriverTxError::Discarded)
+        ));
+    }
+    driver.transmit_with_corrupt_crc(&[0x5a; 26]).await.unwrap();
+    let m = bus.0.lock().unwrap();
+    assert_eq!(m.tx_frames.len(), 1);
+    assert_eq!(m.tx_frames[0][4], 0x80 | 30);
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn corrupt_crc_reports_a_hard_reset_received_meanwhile() {
+    let (mut driver, bus) = driver().await;
+    bus.0.lock().unwrap().tx_event = 1; // I_HARDRST
+    assert!(matches!(
+        driver.transmit_with_corrupt_crc(&[0x87, 0x00]).await,
+        Err(DriverTxError::HardReset)
+    ));
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn cable_reset_writes_the_ordered_set_tokens() {
+    let (mut driver, bus) = driver().await;
+    driver.transmit_cable_reset().await.unwrap();
+    let m = bus.0.lock().unwrap();
+    assert_eq!(m.tx_frames, [vec![0x15, 0x12, 0x15, 0x1b, 0xfe, 0xa1]]);
+}
